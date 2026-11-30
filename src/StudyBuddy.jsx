@@ -1,7 +1,7 @@
 import { useState, useEffect, useRef, useMemo } from "react";
 // ▼ Firebase 실시간 DB
 import { initializeApp } from "firebase/app";
-import { getFirestore, doc, onSnapshot, setDoc } from "firebase/firestore";
+import { getFirestore, doc, onSnapshot, runTransaction } from "firebase/firestore";
 
 // ─────────────────────────────────────────────
 // 우리집 공부방 — v9-FB "Pastel Clean · 실시간 + 위치"
@@ -29,9 +29,9 @@ const DOC_REF = doc(db, "studyroom", "shared");
 // Firebase 연결 키가 아직 예시값("여기에-...")인지 검사 → 연결 안내를 위해 사용
 const FB_CONFIGURED = !String(firebaseConfig.apiKey || "").includes("여기에");
 
-const APP_VERSION = "v11.2-FB";
+const APP_VERSION = "v11.3-FB";
 // 배포(빌드)한 날짜. 코드를 수정해 다시 배포할 때마다 이 값을 그날 날짜로 갱신하면 홈 하단에 자동 반영됩니다.
-const LAST_UPDATED = "2026-08-05";
+const LAST_UPDATED = "2026-11-30";
 const MASTERS = [
   { name: "이경묵", pw: "6476" },
   { name: "민지선", pw: "5551" },
@@ -107,7 +107,29 @@ const THEMES = {
   },
 };
 
-const now = () => Date.now();
+// 작업(op)은 화면·저장 트랜잭션에서 여러 번 다시 적용되므로 매번 같은 결과가 나와야 한다.
+// 작업을 적용하는 동안에는 시계와 난수를 "그 작업이 만들어진 시각/고유 시드"로 고정한다.
+let opClock = null;
+let opRand = null;
+const now = () => (opClock ?? Date.now());
+const rnd = () => (opRand ? opRand() : Math.random());
+// 문자열 시드 → 결정적 난수 생성기 (FNV-1a 해시 + mulberry32)
+const seededRand = (seed) => {
+  let h = 2166136261;
+  for (let i = 0; i < seed.length; i++) h = Math.imul(h ^ seed.charCodeAt(i), 16777619);
+  return () => {
+    h = (h + 0x6d2b79f5) | 0;
+    let t = Math.imul(h ^ (h >>> 15), 1 | h);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+};
+const runOp = (op, data) => {
+  opClock = op.at;
+  opRand = seededRand(op.id);
+  try { return op.fn(data) ?? data; }
+  finally { opClock = null; opRand = null; }
+};
 // 로그인 세션은 기기마다 다르므로 Firestore에는 저장하지 않음
 const stripSession = (d) => { const { session, ...rest } = d; return rest; };
 
@@ -226,8 +248,69 @@ const DEFAULT_DATA = {
   locations: {},
   users: MASTERS.map((m) => ({ ...m, role: "master", createdAt: now() })),
   loginLogs: [],
-  session: null,
 };
+
+// 저장된 프로필에 누락된 키만 기본값으로 채우고, 저장된 값(포인트·할일·보상·구매·사용·타이머 등)은 절대 덮어쓰지 않음
+const normProfile = (saved, fallback) => {
+  const base = saved || fallback || {};
+  return {
+    points: base.points ?? 0,
+    todos: base.todos ?? [],
+    rewards: base.rewards ?? [],
+    purchases: base.purchases ?? [],
+    usedRewards: base.usedRewards ?? {},
+    timerActive: base.timerActive ?? null,
+    timerLogs: base.timerLogs ?? [],
+    bonuses: base.bonuses ?? [],
+    // 미래 버전에서 추가될 수 있는 알 수 없는 필드도 그대로 보존
+    ...base,
+  };
+};
+const mergeMasters = (users) => {
+  const merged = [...(users || [])];
+  MASTERS.forEach((m) => {
+    if (!merged.some((u) => u.name === m.name)) merged.push({ ...m, role: "master", createdAt: now() });
+  });
+  return merged.length ? merged : DEFAULT_DATA.users;
+};
+// 서버 문서 → 앱 데이터 (기본값을 먼저 깔고 저장된 값으로 덮어써서 "저장된 내역은 유지 + 새 필드만 보강")
+const normalizeDoc = (parsed) => ({
+  ...DEFAULT_DATA,
+  ...stripSession(parsed || {}),
+  first: normProfile(parsed?.first, DEFAULT_DATA.first),
+  second: normProfile(parsed?.second, DEFAULT_DATA.second),
+  third: normProfile(parsed?.third, DEFAULT_DATA.third),
+  history: parsed?.history || [],
+  activityLog: parsed?.activityLog || [],
+  chat: parsed?.chat || [],
+  locations: parsed?.locations || {},
+  loginLogs: parsed?.loginLogs || [],
+  users: mergeMasters(parsed?.users),
+});
+
+// 대기 중인 작업(op)들을 순서대로 적용. 작업 하나가 실패해도 나머지는 계속 적용한다.
+const applyOps = (base, ops) =>
+  ops.reduce((acc, op) => {
+    try { return runOp(op, acc); } catch (e) { console.error("작업 적용 실패:", e); return acc; }
+  }, base);
+
+// 로그인 상태는 기기별로 localStorage에 보관 (새로고침해도 유지)
+const SESSION_KEY = "studybuddy-session";
+const readSession = () => { try { return localStorage.getItem(SESSION_KEY) || null; } catch (e) { return null; } };
+const writeSession = (name) => {
+  try { if (name) localStorage.setItem(SESSION_KEY, name); else localStorage.removeItem(SESSION_KEY); } catch (e) { /* 무시 */ }
+};
+
+// 시간 있는 할 일 먼저(시간순), 시간 없는 건 최근 등록순
+const byTime = (a, b) => {
+  if (a.time && b.time) return a.time.localeCompare(b.time);
+  if (a.time) return -1;
+  if (b.time) return 1;
+  return (b.createdAt || 0) - (a.createdAt || 0);
+};
+
+// 로컬 기준 YYYY-MM-DD (toISOString은 UTC라 한국 시간 오전 9시 전엔 어제 날짜가 됨)
+const localDateStr = (d = new Date()) => `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
 
 function startOfWeek() {
   const d = new Date();
@@ -307,13 +390,9 @@ function FontLoader() {
   useEffect(() => {
     const id = "nanum-square-neo-font";
     if (document.getElementById(id)) return;
-    const link = document.createElement("link");
-    link.id = id;
-    link.rel = "stylesheet";
-    link.href = "https://cdn.jsdelivr.net/gh/projectnoonnu/noonfonts_2108@1.1/NanumSquareNeo-Variable.woff2";
-    // 위 woff2 직접로드 대신 @font-face 주입
+    // @font-face 주입
     const style = document.createElement("style");
-    style.id = id + "-style";
+    style.id = id;
     style.textContent = `
       @font-face {
         font-family: 'NanumSquareNeo';
@@ -331,6 +410,9 @@ const FONT = { fontFamily: "'NanumSquareNeo', 'Pretendard', -apple-system, sans-
 
 export default function StudyBuddy() {
   const [data, setData] = useState(DEFAULT_DATA);
+  // 로그인 세션은 기기마다 다르므로 서버 데이터와 분리해 이 기기에만 보관
+  const [session, setSessionState] = useState(readSession);
+  const setSession = (name) => { writeSession(name); setSessionState(name); };
   const [kid, setKid] = useState("first");
   const [tab, setTab] = useState("home");
   const [loaded, setLoaded] = useState(false);
@@ -356,7 +438,7 @@ export default function StudyBuddy() {
   });
   const toastTimer = useRef(null);
 
-  const currentUser = data.users.find((u) => u.name === data.session) || null;
+  const currentUser = data.users.find((u) => u.name === session) || null;
   const isMaster = currentUser?.role === "master";
   // 학생이면 자기 프로필로 고정, 부모(관리자)면 선택한 탭 사용
   const myKidKey = currentUser ? KID_KEY_BY_NAME[currentUser.name] : null;
@@ -422,23 +504,111 @@ export default function StudyBuddy() {
     };
   }, []);
 
-  // 원격(다른 기기)에서 온 변경인지 표시 → 저장 루프 방지
-  const remoteEcho = useRef(false);
-  // 서버에서 실제 데이터를 최소 1번 읽기 전에는 저장 금지 → 초기값으로 덮어쓰는 사고 방지
-  const hydrated = useRef(false);
-  // 서버에 실제 내용이 있었는지 기억 (빈 데이터로 덮어쓰기 차단용)
-  const sawServerData = useRef(false);
-  // 저장 디바운스 타이머
+  // ───────── 동기화 엔진 ─────────
+  // 모든 변경은 "작업(op) = (이전 데이터) => 다음 데이터" 함수로 대기열에 쌓인다.
+  // 저장할 때는 트랜잭션 안에서 서버 최신본을 읽고 그 위에 대기 작업을 다시 적용해 쓴다.
+  //   → 다른 기기의 변경을 덮어쓰지 않음 (동시 입력해도 둘 다 반영)
+  // 화면은 항상 "서버 최신본 + 아직 저장 안 된 작업"으로 그린다.
+  //   → 저장 대기 중에 다른 기기 변경이 들어와도 내 입력이 사라지지 않음
+  const serverData = useRef(null);         // 마지막으로 확인한 서버 데이터(정규화됨)
+  const serverRev = useRef(-1);            // 그 데이터의 판번호(_rev)
+  const pendingOps = useRef([]);           // [{ id, fn }] 아직 서버 반영이 확인되지 않은 작업
+  const committedIds = useRef(new Set());  // 스냅샷에서 서버 반영이 확인된 작업 id (화면 중복 적용 방지)
+  const saving = useRef(false);
   const saveTimer = useRef(null);
-  // 서버 문서의 판번호(_rev). 저장 시 이 값과 서버 값이 같을 때만 기록 → 남의 최신 변경을 덮어쓰지 않음
-  const baseRev = useRef(null);
-  // 구독으로 확인한 서버의 최신 판번호 (저장 직전 비교용)
-  const latestServerRev = useRef(null);
+  const retryCount = useRef(0);
+  // 서버에서 실제 데이터를 확인했는지 (캐시/오프라인 상태에서 타이머 자동종료 등을 막기 위함)
+  const hydrated = useRef(false);
   // 지금까지 확인한 가장 높은 앱 버전 (문서에 기록해 구버전 기기에 알림)
   const latestVerRef = useRef(APP_VERSION);
-  // 항상 최신 상태를 가리키는 참조 (예약된 저장이 옛 데이터를 쓰지 않도록)
-  const latestData = useRef(data);
-  latestData.current = data;
+  // 저장자 이름 (예약된 저장이 옛 렌더의 값을 쓰지 않도록 참조로 보관)
+  const writerRef = useRef("?");
+  writerRef.current = currentUser?.name || "?";
+
+  const visibleOps = () => pendingOps.current.filter((op) => !committedIds.current.has(op.id));
+  // 서버 최신본 위에 대기 작업을 얹어 화면 갱신
+  const rebuildView = () => {
+    if (serverData.current) setData(applyOps(serverData.current, visibleOps()));
+  };
+
+  const scheduleSave = (delay = 600) => {
+    if (!FB_CONFIGURED || saveTimer.current) return;
+    saveTimer.current = setTimeout(() => {
+      saveTimer.current = null;
+      flushSave();
+    }, delay);
+  };
+
+  // 변경 요청: 화면에 즉시 반영하고 저장 대기열에 넣는다
+  const mutate = (fn) => {
+    const op = { id: `op${Date.now()}${Math.random().toString(36).slice(2, 8)}`, at: Date.now(), fn };
+    pendingOps.current.push(op);
+    setData((prev) => runOp(op, prev));
+    scheduleSave();
+  };
+
+  // 실제 저장: 트랜잭션으로 "서버 최신본 + 대기 작업"을 원자적으로 기록
+  const flushSave = async () => {
+    if (saving.current) return; // 저장 중이면 끝난 뒤 이어서 처리
+    const ops = pendingOps.current.slice();
+    if (ops.length === 0) return;
+    saving.current = true;
+    let retryDelay = null;
+    try {
+      let blocked = false;
+      const written = await runTransaction(db, async (tx) => {
+        blocked = false;
+        const snap = await tx.get(DOC_REF);
+        const raw = snap.exists() ? snap.data() : null;
+        const base = normalizeDoc(raw);
+        const next = applyOps(base, ops);
+        // 사고 방지: 내용이 있던 데이터를 "빈 데이터"로 만드는 저장은 거부
+        if (raw && !looksEmptyData(base) && looksEmptyData(next)) { blocked = true; return null; }
+        const docLatest = raw?._latestVer;
+        const out = {
+          ...stripSession(next),
+          _rev: (raw?._rev || 0) + 1,
+          _updatedAt: Date.now(),
+          _writer: writerRef.current,
+          _writerVer: APP_VERSION, // 어느 버전이 마지막으로 썼는지 (버전 섞임 감지용)
+          // 지금까지 본 것 중 가장 높은 버전 → 구버전 기기가 이 값을 보고 업데이트 안내를 띄움
+          _latestVer: docLatest && verGt(docLatest, APP_VERSION) ? docLatest : APP_VERSION,
+          _lastOps: ops.map((o) => o.id), // 이 저장에 포함된 작업 (다른 스냅샷과 중복 적용 방지)
+        };
+        tx.set(DOC_REF, out);
+        return out;
+      });
+      // 저장했거나(성공) 차단했거나 → 이번 작업들은 대기열에서 제거
+      const doneIds = new Set(ops.map((o) => o.id));
+      pendingOps.current = pendingOps.current.filter((o) => !doneIds.has(o.id));
+      doneIds.forEach((id) => committedIds.current.delete(id));
+      if (blocked) {
+        console.warn("빈 데이터로 덮어쓰려는 저장을 차단했습니다.");
+        setSaveBlocked(true);
+      } else if (written && written._rev > serverRev.current) {
+        serverData.current = normalizeDoc(written);
+        serverRev.current = written._rev;
+      }
+      rebuildView();
+      retryCount.current = 0;
+      setSaveError(false);
+      setSaveErrCode("");
+    } catch (e) {
+      // 작업은 대기열에 그대로 남겨두고 잠시 후 재시도 (오프라인이면 연결 복구 시 자동 재시도)
+      console.error("저장 실패:", e);
+      const transient = e && ["unavailable", "deadline-exceeded", "aborted", "cancelled", "internal", "failed-precondition"].includes(e.code);
+      if (transient) retryDelay = Math.min(30000, 800 * Math.pow(2, retryCount.current)); // 0.8s → … → 최대 30s
+      retryCount.current += 1;
+      if (!transient || retryCount.current > 3) {
+        setSaveErrCode(e?.code || e?.message || "unknown");
+        setSaveError(true);
+      }
+    } finally {
+      saving.current = false;
+      if (retryDelay != null) scheduleSave(retryDelay);
+      else if (pendingOps.current.length > 0 && retryCount.current === 0) scheduleSave(); // 저장 중 새로 쌓인 작업
+    }
+  };
 
   // ① 실시간 구독: Firestore 문서가 바뀔 때마다 자동으로 화면 갱신
   useEffect(() => {
@@ -448,96 +618,64 @@ export default function StudyBuddy() {
       setLoaded(true);
       return;
     }
-    // 저장된 프로필에 누락된 키만 기본값으로 채우고, 저장된 값(포인트·할일·보상·구매·사용·타이머 등)은 절대 덮어쓰지 않음
-    const normProfile = (saved, fallback) => {
-      const base = saved || fallback || {};
-      return {
-        points: base.points ?? 0,
-        todos: base.todos ?? [],
-        rewards: base.rewards ?? [],
-        purchases: base.purchases ?? [],
-        usedRewards: base.usedRewards ?? {},
-        timerActive: base.timerActive ?? null,
-        timerLogs: base.timerLogs ?? [],
-        bonuses: base.bonuses ?? [],
-        // 미래 버전에서 추가될 수 있는 알 수 없는 필드도 그대로 보존
-        ...base,
-      };
-    };
-    const mergeMasters = (users) => {
-      const merged = [...(users || [])];
-      MASTERS.forEach((m) => {
-        if (!merged.some((u) => u.name === m.name)) merged.push({ ...m, role: "master", createdAt: now() });
-      });
-      return merged.length ? merged : DEFAULT_DATA.users;
-    };
 
     const unsub = onSnapshot(
       DOC_REF,
       { includeMetadataChanges: true },
       (snap) => {
-        // ★ 핵심: 캐시에서 온 스냅샷인지 구분.
-        //   오프라인/최초접속 시 캐시가 비어 있으면 서버에 데이터가 있어도 exists()=false 가 됨.
-        //   이때 기본값을 쓰면 서버 데이터가 통째로 날아감 → 반드시 서버 확인분만 신뢰한다.
+        // 캐시에서 온 스냅샷인지 구분. 캐시가 비어 있으면 서버에 데이터가 있어도 exists()=false 가 됨
+        //   → "문서 없음"은 서버가 확인해 준 경우에만 믿는다.
         const fromCache = snap.metadata.fromCache;
-        const pending = snap.metadata.hasPendingWrites; // 내가 방금 쓴 값의 즉시 반영분
 
         if (snap.exists()) {
           const parsed = snap.data();
-          remoteEcho.current = true; // 이번 setData는 원격발 → 다시 저장하지 않음
-          setData((prevLocal) => ({
-            // 기본값을 먼저 깔고, 저장된 값으로 덮어써서 "저장된 내역은 항상 유지 + 새 필드만 보강"
-            ...DEFAULT_DATA,
-            ...parsed,
-            first: normProfile(parsed.first, DEFAULT_DATA.first),
-            second: normProfile(parsed.second, DEFAULT_DATA.second),
-            third: normProfile(parsed.third, DEFAULT_DATA.third),
-            history: parsed.history || [],
-            activityLog: parsed.activityLog || [],
-            chat: parsed.chat || [],
-            locations: parsed.locations || {},
-            loginLogs: parsed.loginLogs || [],
-            users: mergeMasters(parsed.users),
-            // 로그인 세션은 기기마다 다름 → 원격값 대신 이 기기 값 유지
-            session: prevLocal.session,
-          }));
+          const rev = parsed._rev || 0;
+          // 이 스냅샷에 이미 들어 있는 내 작업은 화면에 다시 얹지 않음
+          (parsed._lastOps || []).forEach((id) => {
+            if (pendingOps.current.some((o) => o.id === id)) committedIds.current.add(id);
+          });
+          if (rev >= serverRev.current) {
+            serverData.current = normalizeDoc(parsed);
+            serverRev.current = rev;
+          }
+          rebuildView();
+
           if (!fromCache) {
-            hydrated.current = true; // 서버가 확인해 준 데이터를 읽음 → 이제부터 저장 허용
-            baseRev.current = parsed._rev || 0; // 이 판번호를 기준으로 저장한다
-            latestServerRev.current = parsed._rev || 0;
+            hydrated.current = true;
             setSyncing(false);
             // 공유 문서에 기록된 "가장 최신 버전"과 비교 → 이 기기가 구버전이면 알림
             const docLatest = parsed._latestVer;
             const newest = docLatest && verGt(docLatest, APP_VERSION) ? docLatest : APP_VERSION;
             latestVerRef.current = newest;
             setUpdateAvailable(verGt(newest, APP_VERSION) ? newest : null);
-            // 다른 기기가 구버전으로 접속해 있으면 보호 장치가 헐거워짐 → 감지해서 알림
+            // 다른 기기가 구버전으로 접속해 있으면(트랜잭션 없이 덮어씀) 감지해서 알림
             const writerVer = parsed._writerVer;
             const writer = parsed._writer;
-            if (writerVer && writerVer !== APP_VERSION && writer !== (currentUser?.name || "?")) {
+            if (writerVer && writerVer !== APP_VERSION && writer !== writerRef.current) {
               setStaleDevice({ ver: writerVer, who: writer || "다른 기기" });
             } else if (writerVer === APP_VERSION) {
               setStaleDevice(null);
             }
-            if (!looksEmptyData(parsed)) {
-              sawServerData.current = true; // 서버에 실제 내용이 있었음 (빈 데이터 덮어쓰기 차단용)
-              saveLocalSafety(parsed);      // 마지막 정상 데이터를 이 기기에 안전 사본으로 보관
-            }
-          } else if (!pending) {
-            // ★ 서버와 동기화가 끊긴 상태(오프라인/절전 복귀 직후).
-            //   이때 화면의 오래된 상태로 저장하면 최신 서버 데이터를 덮어씀 → 저장 차단.
+            if (!looksEmptyData(parsed)) saveLocalSafety(parsed); // 마지막 정상 데이터를 이 기기에 안전 사본으로 보관
+            // 연결이 돌아왔으니 밀린 작업 저장
+            if (pendingOps.current.length > 0) scheduleSave(0);
+          } else {
             hydrated.current = false;
             setSyncing(true);
           }
         } else if (!fromCache) {
-          // 서버가 "문서 없음"을 확인해 준 경우에만 최초 생성 (진짜 첫 실행)
-          setDoc(DOC_REF, { ...stripSession(DEFAULT_DATA), _rev: 1 }).catch((e) => console.error("초기 생성 실패:", e));
-          baseRev.current = 1;
-          latestServerRev.current = 1;
+          // 서버가 "문서 없음"을 확인해 준 경우에만 최초 생성 (진짜 첫 실행). 트랜잭션이라 동시 생성돼도 안전
+          runTransaction(db, async (tx) => {
+            const s = await tx.get(DOC_REF);
+            if (!s.exists()) tx.set(DOC_REF, { ...stripSession(DEFAULT_DATA), _rev: 1, _writerVer: APP_VERSION, _latestVer: APP_VERSION });
+          }).catch((e) => console.error("초기 생성 실패:", e));
+          serverData.current = normalizeDoc(null);
+          serverRev.current = 0;
+          rebuildView();
           hydrated.current = true;
           setSyncing(false);
         } else {
-          // 캐시발 "문서 없음" → 아직 서버 응답 전일 뿐. 아무것도 하지 않고 저장도 막는다.
+          // 캐시발 "문서 없음" → 아직 서버 응답 전일 뿐
           hydrated.current = false;
           setSyncing(true);
         }
@@ -550,87 +688,24 @@ export default function StudyBuddy() {
         if (err && err.code === "permission-denied") {
           setRuleError(true); // 보안 규칙 만료/차단 → 안내 표시
         }
+        hydrated.current = false;
         setConnected(false);
-        setLoaded(true); // 화면은 띄우되, hydrated는 그대로 false → 저장은 막힘(서버 보호)
+        setLoaded(true);
       }
     );
-    // 6초 안에 응답이 없으면 화면만 띄움. hydrated는 false로 두어 저장은 계속 막음(서버 보호)
+    // 6초 안에 응답이 없으면 화면만 띄움 (입력은 대기열에 쌓였다가 연결되면 저장됨)
     const t = setTimeout(() => setLoaded(true), 6000);
     return () => { clearTimeout(t); unsub(); };
   }, [resyncKey]);
 
-  // 실제 저장 실행.
-  // 판번호(_rev)는 실시간 구독으로 항상 최신값을 알고 있으므로, 트랜잭션 없이도
-  // "내가 아는 판번호 = 서버 판번호"일 때만 쓰도록 해서 덮어쓰기를 막는다.
-  // setDoc은 오프라인이면 대기열에 넣었다가 연결될 때 자동 전송되므로 순간 끊김에 강하다.
-  const flushSave = async (attempt = 0) => {
-    if (!hydrated.current) return;              // 동기화 안 된 상태면 저장 안 함
-    const snapshotData = latestData.current;    // 예약 시점이 아닌 "지금 최신" 상태를 저장
-    if (sawServerData.current && looksEmptyData(snapshotData)) {
-      setSaveBlocked(true);
-      return;
-    }
-    // 구독으로 받아둔 서버 최신 판번호와 내 기준값이 어긋나면(=다른 기기가 먼저 씀) 이번 저장은 건너뛴다.
-    const seenRev = latestServerRev.current;
-    if (baseRev.current !== null && seenRev !== null && seenRev !== baseRev.current) {
-      console.warn("다른 기기의 최신 데이터가 있어 이번 저장을 건너뛰었습니다.");
-      return;
-    }
-    const nextRev = (baseRev.current || 0) + 1;
-    try {
-      await setDoc(DOC_REF, {
-        ...stripSession(snapshotData),
-        _rev: nextRev,
-        _updatedAt: Date.now(),
-        _writer: currentUser?.name || "?",
-        _writerVer: APP_VERSION, // 어느 버전이 마지막으로 썼는지 (버전 섞임 감지용)
-        // 지금까지 본 것 중 가장 높은 버전을 기록 → 구버전 기기가 이 값을 보고 업데이트 안내를 띄움
-        _latestVer: verGt(latestVerRef.current || "", APP_VERSION) ? latestVerRef.current : APP_VERSION,
-      });
-      baseRev.current = nextRev;
-      latestServerRev.current = nextRev;
-      setSaveError(false);
-      setSaveErrCode("");
-    } catch (e) {
-      const transient = e && ["unavailable", "deadline-exceeded", "aborted", "cancelled", "internal"].includes(e.code);
-      if (transient && attempt < 4) {
-        const wait = 800 * Math.pow(2, attempt); // 0.8s → 1.6s → 3.2s → 6.4s
-        console.warn(`저장 재시도 ${attempt + 1}회 (${wait}ms 후)`);
-        setTimeout(() => flushSave(attempt + 1), wait);
-        return;
-      }
-      console.error("저장 실패:", e);
-      setSaveErrCode(e?.code || e?.message || "unknown");
-      setSaveError(true);
-    }
-  };
-
-  // ② 로컬 변경을 Firestore에 저장 (서버를 실제로 읽기 전에는 절대 저장하지 않음)
-  useEffect(() => {
-    if (!loaded || !FB_CONFIGURED) return;
-    if (!hydrated.current) return; // ★ 서버와 동기화된 상태가 아니면 저장 금지
-    if (remoteEcho.current) { remoteEcho.current = false; return; }
-    if (sawServerData.current && looksEmptyData(data)) {
-      console.warn("빈 데이터로 덮어쓰려는 저장을 차단했습니다.");
-      setSaveBlocked(true);
-      return;
-    }
-    // 이미 예약된 저장이 있으면 그대로 둔다(취소하지 않음) → 저장이 조용히 사라지는 문제 방지
-    if (saveTimer.current) return;
-    saveTimer.current = setTimeout(() => {
-      saveTimer.current = null;
-      flushSave();
-    }, 600);
-  }, [data, loaded]);
-
-  // 화면 복귀(절전 해제/탭 전환) 시: 저장을 잠그고 구독을 다시 걸어 서버 상태를 재확인한다.
-  // 오래된 화면 상태가 최신 서버 데이터를 덮어쓰는 사고를 막으면서, 동기화가 영구히 멈추지도 않게 함.
+  // 화면 복귀(절전 해제/탭 전환) 시: 구독을 다시 걸어 서버 상태를 재확인한다.
+  // 저장은 트랜잭션으로 서버 최신본 위에 쓰므로 복귀 직후 입력해도 덮어쓰기 사고가 나지 않는다.
   useEffect(() => {
     const onVis = () => {
       if (document.visibilityState === "visible") {
         hydrated.current = false;
         setSyncing(true);
-        setResyncKey((k) => k + 1); // 재구독 → 서버 스냅샷을 다시 받아 hydrated 복구
+        setResyncKey((k) => k + 1);
       }
     };
     document.addEventListener("visibilitychange", onVis);
@@ -645,12 +720,12 @@ export default function StudyBuddy() {
 
   const actor = () => currentUser?.name || "알 수 없음";
   const pushHistory = (prev, entry) =>
-    [{ id: `h${now()}${Math.random().toString(36).slice(2, 6)}`, at: now(), actor: actor(), ...entry }, ...prev.history].slice(0, 300);
+    [{ id: `h${now()}${rnd().toString(36).slice(2, 6)}`, at: now(), actor: actor(), ...entry }, ...prev.history].slice(0, 300);
   const pushHistoryAs = (prev, actorName, entry) =>
-    [{ id: `h${now()}${Math.random().toString(36).slice(2, 6)}`, at: now(), actor: actorName, ...entry }, ...prev.history].slice(0, 300);
+    [{ id: `h${now()}${rnd().toString(36).slice(2, 6)}`, at: now(), actor: actorName, ...entry }, ...prev.history].slice(0, 300);
 
   const updateProfile = (fn, logEntry) =>
-    setData((prev) => {
+    mutate((prev) => {
       const next = { ...prev, [activeKid]: fn(prev[activeKid]) };
       if (logEntry) next.history = pushHistory(prev, { kidKey: activeKid, ...logEntry });
       return next;
@@ -659,10 +734,10 @@ export default function StudyBuddy() {
   // 공부로그: 온 가족이 함께 보는 활동 피드 (사람이 읽기 쉬운 한 줄 메시지)
   // kind: "start" | "stop" | "buy" | "approve" | "done" 등, text: 완성된 문장
   const logActivity = (kind, text) =>
-    setData((prev) => ({
+    mutate((prev) => ({
       ...prev,
       activityLog: [
-        { id: `a${now()}${Math.random().toString(36).slice(2, 6)}`, at: now(), actor: actor(), kidKey: activeKid, kind, text },
+        { id: `a${now()}${rnd().toString(36).slice(2, 6)}`, at: now(), actor: actor(), kidKey: activeKid, kind, text },
         ...(prev.activityLog || []),
       ].slice(0, 200),
     }));
@@ -671,11 +746,11 @@ export default function StudyBuddy() {
   const sendChat = (text) => {
     const msg = (text || "").trim();
     if (!msg) return false;
-    setData((prev) => ({
+    mutate((prev) => ({
       ...prev,
       chat: [
         {
-          id: `c${now()}${Math.random().toString(36).slice(2, 6)}`,
+          id: `c${now()}${rnd().toString(36).slice(2, 6)}`,
           at: now(),
           name: currentUser?.name || "알 수 없음",
           role: isMaster ? "master" : "student",
@@ -690,7 +765,7 @@ export default function StudyBuddy() {
 
   // 본인 메시지 또는 부모(관리자)는 삭제 가능
   const deleteChat = (id) => {
-    setData((prev) => {
+    mutate((prev) => {
       const target = (prev.chat || []).find((m) => m.id === id);
       if (!target) return prev;
       if (!isMaster && target.name !== currentUser?.name) return prev;
@@ -727,13 +802,9 @@ export default function StudyBuddy() {
         const restored = parsed && parsed.data ? parsed.data : parsed;
         if (!restored || !restored.first || !restored.users) { showToast("백업 파일 형식이 올바르지 않아요"); return; }
         if (!window.confirm("지금 데이터를 이 백업으로 덮어씁니다. 계속할까요?")) return;
-        remoteEcho.current = false; // 로컬 변경으로 처리 → 서버에 저장되게
-        hydrated.current = true;    // 사용자가 명시적으로 복구를 지시함
-        baseRev.current = null;     // 판번호 검사 건너뜀(복구는 강제 적용)
-        latestServerRev.current = null;
-        sawServerData.current = false; // 복구본 기준으로 다시 판단
         setSaveBlocked(false);
-        setData((prev) => ({ ...DEFAULT_DATA, ...restored, session: prev.session }));
+        // 복구도 하나의 작업: 서버 데이터를 통째로 백업본으로 교체
+        mutate(() => normalizeDoc(restored));
         showToast("백업을 불러왔어요");
       } catch (e) { showToast("백업 파일을 읽지 못했어요"); }
     };
@@ -750,19 +821,14 @@ export default function StudyBuddy() {
     if (!snap || !snap.data) { showToast("이 기기에 보관된 사본이 없어요"); return; }
     const when = new Date(snap.at).toLocaleString("ko-KR");
     if (!window.confirm(`이 기기에 보관된 ${when} 시점 데이터로 되돌립니다. 계속할까요?`)) return;
-    remoteEcho.current = false;
-    hydrated.current = true; // 사용자가 명시적으로 복구를 지시함
-    baseRev.current = null;  // 판번호 검사 건너뜀(복구는 강제 적용)
-    latestServerRev.current = null;
-    sawServerData.current = false; // 복구본 기준으로 다시 판단
     setSaveBlocked(false);
-    setData((prev) => ({ ...DEFAULT_DATA, ...snap.data, session: prev.session }));
+    mutate(() => normalizeDoc(snap.data));
     showToast("사본으로 복구했어요");
   };
 
   // 위치 공유: 학생 기기가 자기 위치를 저장 (동의한 경우에만)
   const updateMyLocation = (coords) =>
-    setData((prev) => ({
+    mutate((prev) => ({
       ...prev,
       locations: {
         ...(prev.locations || {}),
@@ -773,11 +839,13 @@ export default function StudyBuddy() {
   const login = (name, pw) => {
     const user = data.users.find((u) => u.name === name.trim());
     const ok = !!user && user.pw === pw;
-    setData((prev) => ({
+    const logId = `l${now()}${rnd().toString(36).slice(2, 6)}`;
+    const at = now();
+    mutate((prev) => ({
       ...prev,
-      loginLogs: [{ id: `l${now()}`, name: name.trim(), at: now(), ok }, ...prev.loginLogs].slice(0, 200),
-      session: ok ? user.name : prev.session,
+      loginLogs: [{ id: logId, name: name.trim(), at, ok }, ...(prev.loginLogs || [])].slice(0, 200),
     }));
+    if (ok) setSession(user.name);
     if (!ok) showToast("이름 또는 비밀번호가 올바르지 않아요");
     else showToast(`${user.name}님, 어서오세요`);
     return ok;
@@ -788,21 +856,25 @@ export default function StudyBuddy() {
     if (!ALLOWED_KIDS.includes(n)) { showToast("등록된 학생만 가입할 수 있어요"); return false; }
     if (!/^\d{4}$/.test(pw)) return showToast("비밀번호는 숫자 4자리예요"), false;
     if (data.users.some((u) => u.name === n)) return showToast("이미 가입된 계정이에요. 로그인해 주세요"), false;
-    setData((prev) => ({
-      ...prev,
-      users: [...prev.users, { name: n, pw, role: "student", createdAt: now() }],
-      loginLogs: [{ id: `l${now()}`, name: n, at: now(), ok: true }, ...prev.loginLogs].slice(0, 200),
-      session: n,
-      history: pushHistoryAs(prev, n, { kidKey: null, action: "회원가입", detail: `"${n}" 계정 생성` }),
-    }));
+    mutate((prev) => {
+      // 다른 기기에서 먼저 가입했다면 중복 생성하지 않음
+      if (prev.users.some((u) => u.name === n)) return prev;
+      return {
+        ...prev,
+        users: [...prev.users, { name: n, pw, role: "student", createdAt: now() }],
+        loginLogs: [{ id: `l${now()}`, name: n, at: now(), ok: true }, ...(prev.loginLogs || [])].slice(0, 200),
+        history: pushHistoryAs(prev, n, { kidKey: null, action: "회원가입", detail: `"${n}" 계정 생성` }),
+      };
+    });
+    setSession(n);
     showToast(`${n}님, 가입 완료`);
     return true;
   };
 
-  const logout = () => setData((prev) => ({ ...prev, session: null }));
+  const logout = () => setSession(null);
 
   const resetUserPw = (name) => {
-    setData((prev) => ({
+    mutate((prev) => ({
       ...prev,
       users: prev.users.map((u) => (u.name === name ? { ...u, pw: RESET_PW } : u)),
       history: pushHistory(prev, { kidKey: null, action: "비번 초기화", detail: `"${name}"의 비밀번호를 ${RESET_PW}으로 초기화` }),
@@ -901,6 +973,7 @@ export default function StudyBuddy() {
 
   const deleteTodo = (id) => {
     const target = profile.todos.find((t) => t.id === id);
+    if (target?.done && !isMaster) { showToast("부모 확인이 끝난 항목은 부모님만 지울 수 있어요"); return; }
     updateProfile(
       (p) => ({ ...p, todos: p.todos.filter((t) => t.id !== id) }),
       { action: "삭제", detail: `"${target?.text || ""}"${target?.done ? " (승인 완료 항목)" : target?.studentDone ? " (1차 완료 항목)" : ""}` }
@@ -1041,7 +1114,7 @@ export default function StudyBuddy() {
         }
         return {
           ...p,
-          bonuses: [{ id: `bn${now()}${Math.random().toString(36).slice(2, 5)}`, itemId, pts: BONUS_PTS, at: stampAt }, ...list],
+          bonuses: [{ id: `bn${now()}${rnd().toString(36).slice(2, 5)}`, itemId, pts: BONUS_PTS, at: stampAt }, ...list],
           points: p.points + BONUS_PTS,
         };
       },
@@ -1068,7 +1141,7 @@ export default function StudyBuddy() {
     if (!label || !amount) { showToast("항목과 포인트를 확인해 주세요"); return false; }
     const stamp = now();
     const actorName = currentUser?.name || "관리자";
-    setData((prev) => {
+    mutate((prev) => {
       const target = prev[kidKey];
       if (!target) return prev;
       // 프리셋(itemId)인데 오늘 이미 지급됐으면 중복 방지
@@ -1079,15 +1152,15 @@ export default function StudyBuddy() {
       const nextProfile = {
         ...target,
         points: Math.max(0, (target.points || 0) + amount),
-        bonuses: [{ id: `bn${stamp}${Math.random().toString(36).slice(2, 5)}`, itemId, pts: amount, at: stamp, label }, ...(target.bonuses || [])],
+        bonuses: [{ id: `bn${stamp}${rnd().toString(36).slice(2, 5)}`, itemId, pts: amount, at: stamp, label }, ...(target.bonuses || [])],
       };
       const histEntry = {
-        id: `h${stamp}${Math.random().toString(36).slice(2, 6)}`, at: stamp, actor: actorName,
+        id: `h${stamp}${rnd().toString(36).slice(2, 6)}`, at: stamp, actor: actorName,
         kidKey, action: amount >= 0 ? "특별포인트" : "특별포인트 회수",
         detail: `"${label}" (${amount >= 0 ? "+" : ""}${amount}P 지급)`,
       };
       const actEntry = {
-        id: `a${stamp}${Math.random().toString(36).slice(2, 6)}`, at: stamp, actor: actorName,
+        id: `a${stamp}${rnd().toString(36).slice(2, 6)}`, at: stamp, actor: actorName,
         kidKey, kind: "bonus",
         text: `${actorName}님이 ${th.realName}님에게 특별포인트 "${label}"을(를) 주었습니다 (${amount >= 0 ? "+" : ""}${amount}P)`,
       };
@@ -1110,9 +1183,10 @@ export default function StudyBuddy() {
     if (!th) return false;
     const amount = Math.abs(Math.round(Number(pts) || 0));
     if (!reason || !amount) { showToast("사유와 포인트를 확인해 주세요"); return false; }
+    const expectedTaken = Math.min(data[kidKey]?.points || 0, amount); // 0 밑으로는 회수되지 않음
     const stamp = now();
     const actorName = currentUser?.name || "관리자";
-    setData((prev) => {
+    mutate((prev) => {
       const target = prev[kidKey];
       if (!target) return prev;
       const before = target.points || 0;
@@ -1120,14 +1194,14 @@ export default function StudyBuddy() {
       const nextProfile = {
         ...target,
         points: Math.max(0, before - amount),
-        bonuses: [{ id: `bn${stamp}${Math.random().toString(36).slice(2, 5)}`, itemId: null, pts: -taken, at: stamp, label: reason }, ...(target.bonuses || [])],
+        bonuses: [{ id: `bn${stamp}${rnd().toString(36).slice(2, 5)}`, itemId: null, pts: -taken, at: stamp, label: reason }, ...(target.bonuses || [])],
       };
       const histEntry = {
-        id: `h${stamp}${Math.random().toString(36).slice(2, 6)}`, at: stamp, actor: actorName,
+        id: `h${stamp}${rnd().toString(36).slice(2, 6)}`, at: stamp, actor: actorName,
         kidKey, action: "포인트 회수", detail: `"${reason}" (-${taken}P 회수)`,
       };
       const actEntry = {
-        id: `a${stamp}${Math.random().toString(36).slice(2, 6)}`, at: stamp, actor: actorName,
+        id: `a${stamp}${rnd().toString(36).slice(2, 6)}`, at: stamp, actor: actorName,
         kidKey, kind: "cancel",
         text: `${actorName}님이 ${th.realName}님의 포인트를 회수했습니다 · "${reason}" (-${taken}P)`,
       };
@@ -1138,7 +1212,7 @@ export default function StudyBuddy() {
         activityLog: [actEntry, ...(prev.activityLog || [])].slice(0, 200),
       };
     });
-    showToast(`${th.realName} · ${reason} -${amount}P 회수`);
+    showToast(`${th.realName} · ${reason} -${expectedTaken}P 회수`);
     return true;
   };
 
@@ -1149,7 +1223,7 @@ export default function StudyBuddy() {
     if (!th) return false;
     const stamp = now();
     const actorName = currentUser?.name || "관리자";
-    setData((prev) => {
+    mutate((prev) => {
       const target = prev[kidKey];
       if (!target) return prev;
       const before = target.points || 0;
@@ -1157,14 +1231,14 @@ export default function StudyBuddy() {
       const nextProfile = {
         ...target,
         points: 0,
-        bonuses: [{ id: `bn${stamp}${Math.random().toString(36).slice(2, 5)}`, itemId: null, pts: -before, at: stamp, label: "포인트 초기화" }, ...(target.bonuses || [])],
+        bonuses: [{ id: `bn${stamp}${rnd().toString(36).slice(2, 5)}`, itemId: null, pts: -before, at: stamp, label: "포인트 초기화" }, ...(target.bonuses || [])],
       };
       const histEntry = {
-        id: `h${stamp}${Math.random().toString(36).slice(2, 6)}`, at: stamp, actor: actorName,
+        id: `h${stamp}${rnd().toString(36).slice(2, 6)}`, at: stamp, actor: actorName,
         kidKey, action: "포인트 초기화", detail: `보유 포인트 ${before}P → 0P`,
       };
       const actEntry = {
-        id: `a${stamp}${Math.random().toString(36).slice(2, 6)}`, at: stamp, actor: actorName,
+        id: `a${stamp}${rnd().toString(36).slice(2, 6)}`, at: stamp, actor: actorName,
         kidKey, kind: "cancel",
         text: `${actorName}님이 ${th.realName}님의 보유 포인트를 초기화했습니다 (${before}P → 0P)`,
       };
@@ -1190,7 +1264,8 @@ export default function StudyBuddy() {
   };
 
   // auto=true 이면 자동 종료(50분 도달 또는 앱 복귀 시 초과 감지)
-  const stopTimer = (auto = false) => {
+  // silent=true 이면 화면 알림 없이 기록만 (부모 기기에서 아이 타이머를 대신 종료할 때)
+  const stopTimer = (auto = false, silent = false) => {
     const active = profile.timerActive;
     if (!active) return;
     if (!auto) {
@@ -1213,24 +1288,41 @@ export default function StudyBuddy() {
       capped = true;
     }
 
-    updateProfile(
-      (p) => ({
-        ...p,
-        timerActive: null,
-        timerLogs: minutes > 0
-          ? [{ id: `tm${now()}`, subject: active.subject, minutes, at: now() }, ...(p.timerLogs || [])]
-          : (p.timerLogs || []),
-      }),
-      minutes > 0
-        ? {
-            action: auto ? "타이머 자동종료" : "타이머 기록",
-            detail: `${subjLabel} ${fmtDur(minutes)}${capped ? ` (실제 ${fmtDur(rawMinutes)} → ${fmtDur(SESSION_LIMIT_MIN)} 상한 적용)` : ""}`,
-          }
-        : null
-    );
-    logActivity("stop", minutes > 0
+    const kidKey = activeKid;
+    const stamp = now();
+    const actorName = actor();
+    const actText = minutes > 0
       ? `${theme.realName}님이 ${subjLabel} 공부를 ${auto ? "자동 종료했습니다" : "종료했습니다"} (${fmtDur(minutes)})`
-      : `${theme.realName}님이 ${subjLabel} 타이머를 종료했습니다`);
+      : `${theme.realName}님이 ${subjLabel} 타이머를 종료했습니다`;
+    // 기록·이력·공부로그를 한 작업으로 처리하고, 서버에서 이미 다른 기기가 같은 세션을 종료했다면 아무것도 하지 않음
+    // (아이 기기와 부모 기기가 동시에 자동 종료해도 기록이 한 번만 남음)
+    mutate((prev) => {
+      const p = prev[kidKey];
+      if (!p?.timerActive || p.timerActive.startAt !== active.startAt) return prev;
+      const next = {
+        ...prev,
+        [kidKey]: {
+          ...p,
+          timerActive: null,
+          timerLogs: minutes > 0
+            ? [{ id: `tm${stamp}`, subject: active.subject, minutes, at: stamp }, ...(p.timerLogs || [])]
+            : (p.timerLogs || []),
+        },
+        activityLog: [
+          { id: `a${stamp}${rnd().toString(36).slice(2, 6)}`, at: stamp, actor: actorName, kidKey, kind: "stop", text: actText },
+          ...(prev.activityLog || []),
+        ].slice(0, 200),
+      };
+      if (minutes > 0) {
+        next.history = pushHistory(prev, {
+          kidKey,
+          action: auto ? "타이머 자동종료" : "타이머 기록",
+          detail: `${subjLabel} ${fmtDur(minutes)}${capped ? ` (실제 ${fmtDur(rawMinutes)} → ${fmtDur(SESSION_LIMIT_MIN)} 상한 적용)` : ""}`,
+        });
+      }
+      return next;
+    });
+    if (silent) return;
     showToast(minutes > 0
       ? (auto
           ? `${fmtDur(SESSION_LIMIT_MIN)} 자동 종료 · ${fmtDur(minutes)} 기록`
@@ -1250,10 +1342,14 @@ export default function StudyBuddy() {
       const elapsedMin = (Date.now() - active.startAt) / 60000;
       if (elapsedMin >= SESSION_LIMIT_MIN) {
         autoStopLock.current = active.startAt;
-        buzz(BUZZ_SESSION_END);            // 진동으로 알림 (소리 없음)
-        setLastSession({ subject: active.subject, at: Date.now() }); // "이어서 하기"용
-        setBreakUntil(Date.now() + BREAK_MIN * 60000); // 5분 휴식 시작
-        stopTimer(true);
+        // 진동·휴식·이어하기 안내는 공부하는 학생 본인 기기에서만 (부모 기기는 조용히 기록만)
+        const ownDevice = !isMaster && myKidKey === activeKid;
+        if (ownDevice) {
+          buzz(BUZZ_SESSION_END);            // 진동으로 알림 (소리 없음)
+          setLastSession({ subject: active.subject, at: Date.now() }); // "이어서 하기"용
+          setBreakUntil(Date.now() + BREAK_MIN * 60000); // 5분 휴식 시작
+        }
+        stopTimer(true, !ownDevice);
       }
     };
     check(); // 앱 복귀 직후 이미 초과했는지 먼저 확인
@@ -1352,7 +1448,7 @@ export default function StudyBuddy() {
           {FB_CONFIGURED && connected && syncing && !saveBlocked && !saveError && (
             <div className="mb-3 rounded-2xl border border-stone-200 bg-stone-50 px-4 py-2 flex items-center gap-2">
               <span className="w-3 h-3 rounded-full border-2 border-stone-300 border-t-stone-500 animate-spin shrink-0"></span>
-              <p className="text-[11px] font-bold text-stone-500">서버와 동기화 확인 중… 잠시 후 입력해 주세요.</p>
+              <p className="text-[11px] font-bold text-stone-500">서버와 동기화 확인 중… 입력한 내용은 연결되면 자동 저장돼요.</p>
             </div>
           )}
           {FB_CONFIGURED && saveBlocked && (
@@ -1410,8 +1506,8 @@ export default function StudyBuddy() {
             <div className="mb-3 rounded-2xl border-2 border-amber-300 bg-amber-50 px-4 py-2.5 flex items-start gap-2">
               <span className="text-sm shrink-0 mt-0.5">⚠️</span>
               <p className="text-[11px] font-bold text-amber-700 leading-snug">
-                서버에 연결되지 않았어요. 지금 화면은 임시 데이터일 수 있어요.
-                <span className="font-extrabold"> 연결이 초록으로 바뀌기 전에는 새로 입력·수정하지 마세요.</span> (덮어쓰기 방지 중)
+                서버에 연결되지 않았어요. 지금 화면은 최신이 아닐 수 있어요.
+                <span className="font-extrabold"> 입력한 내용은 연결되면 자동 저장되지만, 앱을 닫으면 사라질 수 있어요.</span>
               </p>
             </div>
           )}
@@ -1927,7 +2023,7 @@ function HomeTab({ theme, profile, stats, toggleStudent, toggleParent, goTab, se
       const ds = ws + i * 86400000;
       const list = profile.todos
         .filter((t) => isSameDay(t.createdAt, ds))
-        .sort((a, b) => (a.time && b.time ? a.time.localeCompare(b.time) : a.time ? -1 : 1));
+        .sort(byTime);
       return { label, ds, date: new Date(ds).getDate(), month: new Date(ds).getMonth() + 1, list, done: list.filter((t) => t.done).length };
     });
   }, [profile]);
@@ -1938,7 +2034,7 @@ function HomeTab({ theme, profile, stats, toggleStudent, toggleParent, goTab, se
     const d = new Date(ds);
     const list = profile.todos
       .filter((t) => isSameDay(t.createdAt, ds))
-      .sort((a, b) => (a.time && b.time ? a.time.localeCompare(b.time) : a.time ? -1 : 1));
+      .sort(byTime);
     return {
       ds,
       date: d.getDate(),
@@ -2313,13 +2409,6 @@ function TodoTab({ theme, profile, toggleStudent, toggleParent, addTodo, editTod
     d.setDate(d.getDate() + delta);
     d.setHours(0, 0, 0, 0);
     setTargetDate(d.getTime());
-  };
-
-  const byTime = (a, b) => {
-    if (a.time && b.time) return a.time.localeCompare(b.time);
-    if (a.time) return -1;
-    if (b.time) return 1;
-    return b.createdAt - a.createdAt;
   };
 
   // 선택한 날짜(targetDate)의 할 일을 보여줌 → 내일 이후 등록분도 여기서 수정/삭제 가능
@@ -2897,7 +2986,7 @@ function PurchaseHistory({ theme, profile, onBack, isMaster, useOwnedReward, und
 // ═══════════ 통계 탭 ═══════════
 function DashTab({ theme, profile }) {
   const [range, setRange] = useState("week");
-  const todayStr = new Date().toISOString().slice(0, 10);
+  const todayStr = localDateStr();
   const [customStart, setCustomStart] = useState(todayStr);
   const [customEnd, setCustomEnd] = useState(todayStr);
 
